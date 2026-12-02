@@ -13,12 +13,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/korotovsky/slack-mcp-server/pkg/test/util"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/param"
 	"github.com/openai/openai-go/responses"
+	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestIntegrationConversations(t *testing.T) {
@@ -652,4 +655,168 @@ func TestUnitIsSlackUserIDPrefix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnitBuildMessageContentOptions(t *testing.T) {
+	sectionBlock := slack.NewSectionBlock(
+		slack.NewTextBlockObject(slack.MarkdownType, "block text", false, false),
+		nil,
+		nil,
+	)
+
+	tests := []struct {
+		name                    string
+		text                    string
+		contentType             string
+		blocks                  []slack.Block
+		clearBlocksWhenTextOnly bool
+		wantText                string
+		wantMrkdwn              string
+		wantBlocks              string
+		wantErr                 bool
+	}{
+		{
+			name:        "text/markdown converts to mrkdwn and keeps line breaks",
+			text:        "Вчера:\n– Пункт ([CD-1](https://jira.cian.tech/browse/CD-1))\n\nСегодня:\n– **План**",
+			contentType: "text/markdown",
+			wantText:    "Вчера:\n– Пункт (<https://jira.cian.tech/browse/CD-1|CD-1>)\n\nСегодня:\n– *План*",
+		},
+		{
+			name:        "text/mrkdwn passes raw Slack mrkdwn untouched",
+			text:        "*жирный* и _курсив_\n<https://example.com|link>",
+			contentType: "text/mrkdwn",
+			wantText:    "*жирный* и _курсив_\n<https://example.com|link>",
+		},
+		{
+			name:        "text/plain disables markdown",
+			text:        "raw **text**",
+			contentType: "text/plain",
+			wantText:    "raw **text**",
+			wantMrkdwn:  "false",
+		},
+		{
+			name:        "blocks provided with fallback text",
+			text:        "fallback",
+			contentType: "text/markdown",
+			blocks:      []slack.Block{sectionBlock},
+			wantText:    "fallback",
+			wantBlocks:  `[{"type":"section","text":{"type":"mrkdwn","text":"block text"}}]`,
+		},
+		{
+			name:                    "clearBlocksWhenTextOnly sends empty blocks array for chat.update",
+			text:                    "updated **text**",
+			contentType:             "text/markdown",
+			clearBlocksWhenTextOnly: true,
+			wantText:                "updated *text*",
+			wantBlocks:              "[]",
+		},
+		{
+			name:        "invalid content_type errors",
+			text:        "hi",
+			contentType: "text/html",
+			wantErr:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, err := buildMessageContentOptions(tt.text, tt.contentType, tt.blocks, tt.clearBlocksWhenTextOnly)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			_, values, err := slack.UnsafeApplyMsgOptions("xoxb-test", "C123", "https://slack.com/api/", opts...)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantText, values.Get("text"))
+			assert.Equal(t, tt.wantMrkdwn, values.Get("mrkdwn"))
+			if tt.wantBlocks != "" {
+				assert.JSONEq(t, tt.wantBlocks, values.Get("blocks"))
+			} else {
+				assert.Empty(t, values.Get("blocks"))
+			}
+		})
+	}
+}
+
+func TestUnitParseParamsToolUpdateMessage(t *testing.T) {
+	ch := &ConversationsHandler{logger: zap.NewNop()}
+	newReq := func(args map[string]any) mcp.CallToolRequest {
+		var req mcp.CallToolRequest
+		req.Params.Arguments = args
+		return req
+	}
+
+	t.Run("disabled when env var missing and not in enabled tools", func(t *testing.T) {
+		t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "")
+		t.Setenv("SLACK_MCP_ENABLED_TOOLS", "")
+		_, err := ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+			"channel_id": "C123",
+			"ts":         "1796215118.915379",
+			"text":       "hello",
+		}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "conversations_update_message")
+	})
+
+	t.Run("enabled via SLACK_MCP_ENABLED_TOOLS", func(t *testing.T) {
+		t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "")
+		t.Setenv("SLACK_MCP_ENABLED_TOOLS", "conversations_update_message")
+		params, err := ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+			"channel_id": "C123",
+			"ts":         "1796215118.915379",
+			"text":       "hello",
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "C123", params.channel)
+		assert.Equal(t, "1796215118.915379", params.ts)
+		assert.Equal(t, "text/markdown", params.contentType)
+	})
+
+	t.Run("channel policy restricts target channel", func(t *testing.T) {
+		t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "C111")
+		t.Setenv("SLACK_MCP_ENABLED_TOOLS", "")
+		_, err := ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+			"channel_id": "C222",
+			"ts":         "1796215118.915379",
+			"text":       "hello",
+		}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not allowed")
+	})
+
+	t.Run("missing or invalid ts fails", func(t *testing.T) {
+		t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "true")
+		for _, ts := range []any{"", "1796215118"} {
+			_, err := ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+				"channel_id": "C123",
+				"ts":         ts,
+				"text":       "hello",
+			}))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "ts must be a valid timestamp")
+		}
+	})
+
+	t.Run("accepts text/mrkdwn and validates invalid content_type", func(t *testing.T) {
+		t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "true")
+		params, err := ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+			"channel_id":   "C123",
+			"ts":           "1796215118.915379",
+			"text":         "*bold*",
+			"content_type": "text/mrkdwn",
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "text/mrkdwn", params.contentType)
+
+		_, err = ch.parseParamsToolUpdateMessage(context.Background(), newReq(map[string]any{
+			"channel_id":   "C123",
+			"ts":           "1796215118.915379",
+			"text":         "hi",
+			"content_type": "text/html",
+		}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "content_type")
+	})
 }

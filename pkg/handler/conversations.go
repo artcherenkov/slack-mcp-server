@@ -23,7 +23,6 @@ import (
 	"github.com/korotovsky/slack-mcp-server/pkg/text"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/slack-go/slack"
-	slackGoUtil "github.com/takara2314/slack-go-util"
 	"go.uber.org/zap"
 )
 
@@ -96,6 +95,14 @@ type searchParams struct {
 type addMessageParams struct {
 	channel     string
 	threadTs    string
+	text        string
+	contentType string
+	blocks      []slack.Block
+}
+
+type updateMessageParams struct {
+	channel     string
+	ts          string
 	text        string
 	contentType string
 	blocks      []slack.Block
@@ -224,31 +231,11 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		options = append(options, slack.MsgOptionTS(params.threadTs))
 	}
 
-	if params.blocks != nil {
-		// Raw blocks provided: use them directly. If text is also provided, it
-		// serves as the notification/fallback text.
-		options = append(options, slack.MsgOptionBlocks(params.blocks...))
-		if params.text != "" {
-			options = append(options, slack.MsgOptionText(params.text, false))
-		}
-	} else {
-		switch params.contentType {
-		case "text/plain":
-			options = append(options, slack.MsgOptionDisableMarkdown())
-			options = append(options, slack.MsgOptionText(params.text, false))
-		case "text/markdown":
-			blocks, err := slackGoUtil.ConvertMarkdownTextToBlocks(params.text)
-			if err != nil {
-				ch.logger.Warn("Markdown parsing error", zap.Error(err))
-				options = append(options, slack.MsgOptionDisableMarkdown())
-				options = append(options, slack.MsgOptionText(params.text, false))
-			} else {
-				options = append(options, slack.MsgOptionBlocks(blocks...))
-			}
-		default:
-			return nil, errors.New("content_type must be either 'text/plain' or 'text/markdown'")
-		}
+	contentOpts, err := buildMessageContentOptions(params.text, params.contentType, params.blocks, false)
+	if err != nil {
+		return nil, err
 	}
+	options = append(options, contentOpts...)
 
 	unfurlOpt := os.Getenv("SLACK_MCP_ADD_MESSAGE_UNFURLING")
 	if text.IsUnfurlingEnabled(params.text, unfurlOpt, ch.logger) {
@@ -282,6 +269,40 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s (ts=%s)", respChannel, respTimestamp)), nil
+}
+
+// ConversationsUpdateMessageHandler updates an existing message in place and returns a confirmation.
+func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ch.logger.Debug("ConversationsUpdateMessageHandler called", zap.Any("params", request.Params))
+
+	if ready, err := ch.apiProvider.IsReady(); !ready {
+		ch.logger.Error("API provider not ready", zap.Error(err))
+		return nil, err
+	}
+
+	params, err := ch.parseParamsToolUpdateMessage(ctx, request)
+	if err != nil {
+		ch.logger.Error("Failed to parse update-message params", zap.Error(err))
+		return nil, err
+	}
+
+	options, err := buildMessageContentOptions(params.text, params.contentType, params.blocks, true)
+	if err != nil {
+		return nil, err
+	}
+
+	ch.logger.Debug("Updating Slack message",
+		zap.String("channel", params.channel),
+		zap.String("ts", params.ts),
+		zap.String("content_type", params.contentType),
+	)
+	respChannel, respTimestamp, _, err := ch.apiProvider.Slack().UpdateMessageContext(ctx, params.channel, params.ts, options...)
+	if err != nil {
+		ch.logger.Error("Slack UpdateMessageContext failed", zap.Error(err))
+		return nil, err
+	}
+
+	return mcp.NewToolResultText(fmt.Sprintf("Successfully updated message %s in channel %s", respTimestamp, respChannel)), nil
 }
 
 // ReactionsAddHandler adds an emoji reaction to a message
@@ -1739,18 +1760,51 @@ func (ch *ConversationsHandler) parseParamsToolConversations(ctx context.Context
 	}, nil
 }
 
-func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, request mcp.CallToolRequest) (*addMessageParams, error) {
+func buildMessageContentOptions(msgText, contentType string, blocks []slack.Block, clearBlocksWhenTextOnly bool) ([]slack.MsgOption, error) {
+	var options []slack.MsgOption
+	if blocks != nil {
+		// Raw blocks provided: use them directly. If text is also provided, it
+		// serves as the notification/fallback text.
+		options = append(options, slack.MsgOptionBlocks(blocks...))
+		if msgText != "" {
+			options = append(options, slack.MsgOptionText(msgText, false))
+		}
+		return options, nil
+	}
+
+	if clearBlocksWhenTextOnly {
+		// Non-nil empty slice emits "blocks":"[]" so chat.update removes any
+		// previously attached Block Kit blocks instead of keeping old ones.
+		options = append(options, slack.MsgOptionBlocks([]slack.Block{}...))
+	}
+
+	switch contentType {
+	case "text/plain":
+		options = append(options, slack.MsgOptionDisableMarkdown())
+		options = append(options, slack.MsgOptionText(msgText, false))
+	case "text/mrkdwn":
+		options = append(options, slack.MsgOptionText(msgText, false))
+	case "text/markdown":
+		options = append(options, slack.MsgOptionText(text.MarkdownToMrkdwn(msgText), false))
+	default:
+		return nil, errors.New("content_type must be 'text/markdown', 'text/mrkdwn', or 'text/plain'")
+	}
+	return options, nil
+}
+
+func (ch *ConversationsHandler) authorizeChannelMessageTool(ctx context.Context, request mcp.CallToolRequest, toolName string) (string, error) {
 	toolConfig := os.Getenv("SLACK_MCP_ADD_MESSAGE_TOOL")
 	enabledTools := os.Getenv("SLACK_MCP_ENABLED_TOOLS")
 
 	if toolConfig == "" {
-		if !strings.Contains(enabledTools, "conversations_add_message") {
-			ch.logger.Error("Add-message tool disabled by default")
-			return nil, errors.New(
-				"by default, the conversations_add_message tool is disabled to guard Slack workspaces against accidental spamming. " +
-					"To enable it, set the SLACK_MCP_ADD_MESSAGE_TOOL environment variable to true, 1, or comma separated list of channels " +
-					"to limit where the MCP can post messages, e.g. 'SLACK_MCP_ADD_MESSAGE_TOOL=C1234567890,D0987654321', 'SLACK_MCP_ADD_MESSAGE_TOOL=!C1234567890' " +
+		if !strings.Contains(enabledTools, toolName) {
+			ch.logger.Error("Message write tool disabled by default", zap.String("tool", toolName))
+			return "", fmt.Errorf(
+				"by default, the %s tool is disabled to guard Slack workspaces against accidental spamming. "+
+					"To enable it, set the SLACK_MCP_ADD_MESSAGE_TOOL environment variable to true, 1, or comma separated list of channels "+
+					"to limit where the MCP can post messages, e.g. 'SLACK_MCP_ADD_MESSAGE_TOOL=C1234567890,D0987654321', 'SLACK_MCP_ADD_MESSAGE_TOOL=!C1234567890' "+
 					"to enable all except one or 'SLACK_MCP_ADD_MESSAGE_TOOL=true' for all channels and DMs",
+				toolName,
 			)
 		}
 		toolConfig = "true"
@@ -1758,25 +1812,22 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 
 	channel := request.GetString("channel_id", "")
 	if channel == "" {
-		ch.logger.Error("channel_id missing in add-message params")
-		return nil, errors.New("channel_id must be a string")
+		ch.logger.Error("channel_id missing in message params", zap.String("tool", toolName))
+		return "", errors.New("channel_id must be a string")
 	}
 	channel, err := ch.resolveChannelID(ctx, channel)
 	if err != nil {
 		ch.logger.Error("Channel not found", zap.String("channel", channel), zap.Error(err))
-		return nil, err
+		return "", err
 	}
 	if !isChannelAllowed(channel) {
-		ch.logger.Warn("Add-message tool not allowed for channel", zap.String("channel", channel), zap.String("policy", toolConfig))
-		return nil, fmt.Errorf("conversations_add_message tool is not allowed for channel %q, applied policy: %s", channel, toolConfig)
+		ch.logger.Warn("Message write tool not allowed for channel", zap.String("tool", toolName), zap.String("channel", channel), zap.String("policy", toolConfig))
+		return "", fmt.Errorf("%s tool is not allowed for channel %q, applied policy: %s", toolName, channel, toolConfig)
 	}
+	return channel, nil
+}
 
-	threadTs := request.GetString("thread_ts", "")
-	if threadTs != "" && !strings.Contains(threadTs, ".") {
-		ch.logger.Error("Invalid thread_ts format", zap.String("thread_ts", threadTs))
-		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
-	}
-
+func (ch *ConversationsHandler) parseMessageContent(request mcp.CallToolRequest) (string, string, []slack.Block, error) {
 	msgText := request.GetString("text", "")
 	if msgText == "" {
 		// Backward compatibility with "payload" parameter
@@ -1784,9 +1835,9 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 	}
 
 	contentType := request.GetString("content_type", "text/markdown")
-	if contentType != "text/plain" && contentType != "text/markdown" {
+	if contentType != "text/plain" && contentType != "text/markdown" && contentType != "text/mrkdwn" {
 		ch.logger.Error("Invalid content_type", zap.String("content_type", contentType))
-		return nil, errors.New("content_type must be either 'text/plain' or 'text/markdown'")
+		return "", "", nil, errors.New("content_type must be 'text/markdown', 'text/mrkdwn', or 'text/plain'")
 	}
 
 	// Parse optional raw blocks JSON. Accepts blocks as either:
@@ -1807,14 +1858,14 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 			blocksJSON, err = json.Marshal(v)
 			if err != nil {
 				ch.logger.Error("Failed to marshal blocks argument", zap.Error(err))
-				return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
+				return "", "", nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
 			}
 		}
 		if blocksJSON != nil {
 			var slackBlocks slack.Blocks
 			if err := json.Unmarshal(blocksJSON, &slackBlocks); err != nil {
 				ch.logger.Error("Failed to parse blocks JSON", zap.Error(err))
-				return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
+				return "", "", nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
 			}
 			blocks = slackBlocks.BlockSet
 		}
@@ -1823,12 +1874,58 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 	// Require either text or blocks
 	if msgText == "" && blocks == nil {
 		ch.logger.Error("Message text and blocks both missing")
-		return nil, errors.New("either text or blocks must be provided")
+		return "", "", nil, errors.New("either text or blocks must be provided")
+	}
+
+	return msgText, contentType, blocks, nil
+}
+
+func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, request mcp.CallToolRequest) (*addMessageParams, error) {
+	channel, err := ch.authorizeChannelMessageTool(ctx, request, "conversations_add_message")
+	if err != nil {
+		return nil, err
+	}
+
+	threadTs := request.GetString("thread_ts", "")
+	if threadTs != "" && !strings.Contains(threadTs, ".") {
+		ch.logger.Error("Invalid thread_ts format", zap.String("thread_ts", threadTs))
+		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
+	}
+
+	msgText, contentType, blocks, err := ch.parseMessageContent(request)
+	if err != nil {
+		return nil, err
 	}
 
 	return &addMessageParams{
 		channel:     channel,
 		threadTs:    threadTs,
+		text:        msgText,
+		contentType: contentType,
+		blocks:      blocks,
+	}, nil
+}
+
+func (ch *ConversationsHandler) parseParamsToolUpdateMessage(ctx context.Context, request mcp.CallToolRequest) (*updateMessageParams, error) {
+	channel, err := ch.authorizeChannelMessageTool(ctx, request, "conversations_update_message")
+	if err != nil {
+		return nil, err
+	}
+
+	ts := request.GetString("ts", "")
+	if ts == "" || !strings.Contains(ts, ".") {
+		ch.logger.Error("Invalid ts format", zap.String("ts", ts))
+		return nil, errors.New("ts must be a valid timestamp in format 1234567890.123456")
+	}
+
+	msgText, contentType, blocks, err := ch.parseMessageContent(request)
+	if err != nil {
+		return nil, err
+	}
+
+	return &updateMessageParams{
+		channel:     channel,
+		ts:          ts,
 		text:        msgText,
 		contentType: contentType,
 		blocks:      blocks,
