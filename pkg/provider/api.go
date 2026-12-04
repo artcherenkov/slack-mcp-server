@@ -274,6 +274,11 @@ type MCPSlackClient struct {
 	teamEndpoint string
 }
 
+type imRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 type ApiProvider struct {
 	transport string
 	client    SlackAPI
@@ -298,8 +303,44 @@ type ApiProvider struct {
 	channelsReady             atomic.Bool
 	refreshingChannels        atomic.Bool // true while a background refresh goroutine is running
 	lastForcedChannelsRefresh time.Time
-	channelsMu                sync.RWMutex // protects lastForcedChannelsRefresh
-	fetchChannelsMu           sync.Mutex   // serializes fetchAndStoreChannels calls
+	lastForcedIMRefresh       time.Time
+	imRefreshInFlight         *imRefreshCall
+	channelsMu                sync.RWMutex // protects lastForcedChannelsRefresh, lastForcedIMRefresh, imRefreshInFlight, channelsSnapshot updates
+	channelsCacheWriteMu      sync.Mutex   // serializes writes to channelsCachePath
+	fetchChannelsOnce         sync.Once
+	fetchChannelsSem          chan struct{} // binary semaphore serializing fetchAndStoreChannels (supports ctx cancellation)
+}
+
+// NewTestProvider constructs an ApiProvider backed by a custom SlackAPI implementation for unit tests.
+func NewTestProvider(client SlackAPI, logger *zap.Logger, users *UsersCache, channels *ChannelsCache, channelsCachePath string, minRefreshInterval time.Duration) *ApiProvider {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if users == nil {
+		users = &UsersCache{
+			Users:    make(map[string]slack.User),
+			UsersInv: make(map[string]string),
+		}
+	}
+	if channels == nil {
+		channels = &ChannelsCache{
+			Channels:    make(map[string]Channel),
+			ChannelsInv: make(map[string]string),
+		}
+	}
+	ap := &ApiProvider{
+		transport:          "stdio",
+		client:             client,
+		logger:             logger,
+		cacheTTL:           defaultCacheTTL,
+		minRefreshInterval: minRefreshInterval,
+		channelsCachePath:  channelsCachePath,
+	}
+	ap.usersSnapshot.Store(users)
+	ap.channelsSnapshot.Store(channels)
+	ap.usersReady.Store(true)
+	ap.channelsReady.Store(true)
+	return ap
 }
 
 func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlackClient, error) {
@@ -452,6 +493,7 @@ func (c *MCPSlackClient) GetConversationsContext(ctx context.Context, params *sl
 					GroupConversation: slack.GroupConversation{
 						Conversation: slack.Conversation{
 							ID:                 ec.ID,
+							User:               ec.User,
 							IsIM:               ec.IsIM,
 							IsMpIM:             ec.IsMpIM,
 							IsPrivate:          ec.IsPrivate,
@@ -1052,6 +1094,9 @@ func (ap *ApiProvider) RefreshChannels(ctx context.Context) error {
 // Rate limited by SLACK_MCP_MIN_REFRESH_INTERVAL (default 30s) to prevent API abuse.
 // Returns ErrRefreshRateLimited if refresh is skipped due to rate limiting.
 func (ap *ApiProvider) ForceRefreshChannels(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if ap.minRefreshInterval > 0 {
 		// Use single lock scope for check-and-update to prevent TOCTOU race
 		ap.channelsMu.Lock()
@@ -1070,6 +1115,51 @@ func (ap *ApiProvider) ForceRefreshChannels(ctx context.Context) error {
 
 	ap.logger.Info("Force refreshing channels cache")
 	return ap.refreshChannelsInternal(ctx, true)
+}
+
+func (ap *ApiProvider) acquireFetchChannelsLock(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ap.fetchChannelsOnce.Do(func() {
+		ap.fetchChannelsSem = make(chan struct{}, 1)
+	})
+	select {
+	case ap.fetchChannelsSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-ap.fetchChannelsSem
+			return nil, err
+		}
+		return func() { <-ap.fetchChannelsSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (ap *ApiProvider) writeChannelsCache(channels []Channel) {
+	if ap.channelsCachePath == "" || len(channels) == 0 {
+		return
+	}
+
+	data, err := json.MarshalIndent(channels, "", "  ")
+	if err != nil {
+		ap.logger.Error("Failed to marshal channels for cache", zap.Error(err))
+		return
+	}
+
+	ap.channelsCacheWriteMu.Lock()
+	defer ap.channelsCacheWriteMu.Unlock()
+
+	// Atomic write: temp file + rename to prevent partial/corrupt files
+	if err := atomicWriteFile(ap.channelsCachePath, data, 0600); err != nil {
+		ap.logger.Error("Failed to write cache file",
+			zap.String("cache_file", ap.channelsCachePath),
+			zap.Error(err))
+	} else {
+		ap.logger.Info("Wrote channels to cache",
+			zap.Int("count", len(channels)),
+			zap.String("cache_file", ap.channelsCachePath))
+	}
 }
 
 func (ap *ApiProvider) refreshChannelsInternal(ctx context.Context, force bool) error {
@@ -1163,13 +1253,122 @@ func (ap *ApiProvider) spawnBackgroundChannelsRefresh() {
 	}()
 }
 
-// fetchAndStoreChannels fetches all channels from the Slack API and updates the snapshot and cache file.
-// Serialized by fetchChannelsMu to prevent concurrent fetches from racing on snapshot/file writes.
-func (ap *ApiProvider) fetchAndStoreChannels(ctx context.Context) error {
-	ap.fetchChannelsMu.Lock()
-	defer ap.fetchChannelsMu.Unlock()
+// TriggerBackgroundChannelsRefresh starts a background full channel refresh if one is not already running.
+func (ap *ApiProvider) TriggerBackgroundChannelsRefresh() {
+	ap.spawnBackgroundChannelsRefresh()
+}
 
-	channels := ap.GetChannels(ctx, AllChanTypes)
+// RefreshIMChannels fetches only IM conversations and merges them into the existing snapshot
+// and on-disk cache without disturbing non-IM channels or triggering a full workspace scan.
+// Concurrent callers coalesce into a single in-flight Slack API fetch.
+func (ap *ApiProvider) RefreshIMChannels(ctx context.Context) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	ap.channelsMu.Lock()
+	if ap.imRefreshInFlight != nil {
+		call := ap.imRefreshInFlight
+		ap.channelsMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if ap.minRefreshInterval > 0 && !ap.lastForcedIMRefresh.IsZero() {
+		sinceLast := time.Since(ap.lastForcedIMRefresh)
+		if sinceLast < ap.minRefreshInterval {
+			ap.channelsMu.Unlock()
+			ap.logger.Debug("Skipping IM channels refresh, within rate limit",
+				zap.Duration("since_last", sinceLast),
+				zap.Duration("min_interval", ap.minRefreshInterval))
+			return ErrRefreshRateLimited
+		}
+	}
+
+	call := &imRefreshCall{done: make(chan struct{})}
+	ap.imRefreshInFlight = call
+	ap.channelsMu.Unlock()
+
+	defer func() {
+		call.err = err
+		ap.channelsMu.Lock()
+		if ap.imRefreshInFlight == call {
+			ap.imRefreshInFlight = nil
+		}
+		if !errors.Is(err, context.Canceled) {
+			ap.lastForcedIMRefresh = time.Now()
+		}
+		ap.channelsMu.Unlock()
+		close(call.done)
+	}()
+
+	fetched, fetchErr := ap.getChannelsMultiType(ctx, []string{"im"})
+	if fetchErr != nil {
+		return fetchErr
+	}
+
+	ap.channelsMu.Lock()
+	current := ap.channelsSnapshot.Load()
+	baseLen := len(fetched)
+	if current != nil {
+		baseLen += len(current.Channels)
+	}
+	newSnapshot := &ChannelsCache{
+		Channels:    make(map[string]Channel, baseLen),
+		ChannelsInv: make(map[string]string, baseLen),
+	}
+	if current != nil {
+		for k, v := range current.Channels {
+			newSnapshot.Channels[k] = v
+		}
+		for k, v := range current.ChannelsInv {
+			newSnapshot.ChannelsInv[k] = v
+		}
+	}
+	for _, ch := range fetched {
+		if !ch.IsIM {
+			continue
+		}
+		if old, existed := newSnapshot.Channels[ch.ID]; existed && old.Name != ch.Name {
+			if invID, ok := newSnapshot.ChannelsInv[old.Name]; ok && invID == ch.ID {
+				delete(newSnapshot.ChannelsInv, old.Name)
+			}
+		}
+		newSnapshot.Channels[ch.ID] = ch
+		if ch.Name != "" {
+			newSnapshot.ChannelsInv[ch.Name] = ch.ID
+		}
+	}
+	ap.channelsSnapshot.Store(newSnapshot)
+	allChannels := make([]Channel, 0, len(newSnapshot.Channels))
+	for _, ch := range newSnapshot.Channels {
+		allChannels = append(allChannels, ch)
+	}
+	ap.channelsMu.Unlock()
+
+	ap.writeChannelsCache(allChannels)
+	return nil
+}
+
+// fetchAndStoreChannels fetches all channels from the Slack API and updates the snapshot and cache file.
+// Serialized by fetchChannelsSem to prevent concurrent fetches from racing on snapshot/file writes.
+func (ap *ApiProvider) fetchAndStoreChannels(ctx context.Context) error {
+	release, err := ap.acquireFetchChannelsLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	channels, err := ap.fetchAllChannels(ctx)
+	if err != nil {
+		if ap.channelsReady.Load() {
+			ap.logger.Warn("Channel fetch failed, keeping existing cache", zap.Error(err))
+		}
+		return err
+	}
 
 	if len(channels) == 0 {
 		if ap.channelsReady.Load() {
@@ -1179,21 +1378,7 @@ func (ap *ApiProvider) fetchAndStoreChannels(ctx context.Context) error {
 		return errors.New("API returned zero channels and no existing cache is available")
 	}
 
-	if data, err := json.MarshalIndent(channels, "", "  "); err != nil {
-		ap.logger.Error("Failed to marshal channels for cache", zap.Error(err))
-	} else {
-		// Atomic write: temp file + rename to prevent partial/corrupt files
-		if err := atomicWriteFile(ap.channelsCachePath, data, 0600); err != nil {
-			ap.logger.Error("Failed to write cache file",
-				zap.String("cache_file", ap.channelsCachePath),
-				zap.Error(err))
-		} else {
-			ap.logger.Info("Wrote channels to cache",
-				zap.Int("count", len(channels)),
-				zap.String("cache_file", ap.channelsCachePath))
-		}
-	}
-
+	ap.writeChannelsCache(channels)
 	ap.channelsReady.Store(true)
 
 	return nil
@@ -1236,10 +1421,14 @@ func (ap *ApiProvider) GetSlackConnect(ctx context.Context) ([]slack.User, error
 }
 
 func (ap *ApiProvider) GetChannelsType(ctx context.Context, channelType string) []Channel {
-	return ap.getChannelsMultiType(ctx, []string{channelType})
+	chans, err := ap.getChannelsMultiType(ctx, []string{channelType})
+	if err != nil {
+		return nil
+	}
+	return chans
 }
 
-func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []string) []Channel {
+func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []string) ([]Channel, error) {
 	params := &slack.GetConversationsParameters{
 		Types:           channelTypes,
 		Limit:           999,
@@ -1254,10 +1443,20 @@ func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []
 		err     error
 	)
 
+	var usersMap map[string]slack.User
+	if um := ap.ProvideUsersMap(); um != nil {
+		usersMap = um.Users
+	}
+
 	for {
-		if err := ap.rateLimiter.Wait(ctx); err != nil {
-			ap.logger.Error("Rate limiter wait failed", zap.Error(err))
-			return nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if ap.rateLimiter != nil {
+			if err := ap.rateLimiter.Wait(ctx); err != nil {
+				ap.logger.Error("Rate limiter wait failed", zap.Error(err))
+				return nil, err
+			}
 		}
 
 		channels, nextcur, err = ap.client.GetConversationsContext(ctx, params)
@@ -1267,7 +1466,7 @@ func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []
 		)
 		if err != nil {
 			ap.logger.Error("Failed to fetch channels", zap.Error(err))
-			break
+			return nil, err
 		}
 
 		for _, channel := range channels {
@@ -1284,7 +1483,7 @@ func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []
 				channel.IsMpIM,
 				channel.IsPrivate,
 				channel.IsExtShared,
-				ap.ProvideUsersMap().Users,
+				usersMap,
 			)
 			chans = append(chans, ch)
 		}
@@ -1295,19 +1494,21 @@ func (ap *ApiProvider) getChannelsMultiType(ctx context.Context, channelTypes []
 
 		params.Cursor = nextcur
 	}
-	return chans
+	return chans, nil
 }
 
-func (ap *ApiProvider) GetChannels(ctx context.Context, channelTypes []string) []Channel {
-	if len(channelTypes) == 0 {
-		channelTypes = AllChanTypes
-	}
-
+func (ap *ApiProvider) fetchAllChannels(ctx context.Context) ([]Channel, error) {
 	// Fetch all channel types in a single paginated call. The standard
 	// conversations.list API supports multiple types per request, and the edge
 	// API (Enterprise Grid + non-OAuth) returns all types regardless. This
 	// avoids making 4 separate API round-trips (one per type).
-	chans := ap.getChannelsMultiType(ctx, AllChanTypes)
+	chans, err := ap.getChannelsMultiType(ctx, AllChanTypes)
+	if err != nil {
+		return nil, err
+	}
+	if len(chans) == 0 {
+		return chans, nil
+	}
 
 	// Build new snapshot with all fetched channels
 	newSnapshot := &ChannelsCache{
@@ -1318,12 +1519,32 @@ func (ap *ApiProvider) GetChannels(ctx context.Context, channelTypes []string) [
 		newSnapshot.Channels[ch.ID] = ch
 		newSnapshot.ChannelsInv[ch.Name] = ch.ID
 	}
+
+	ap.channelsMu.Lock()
 	ap.channelsSnapshot.Store(newSnapshot)
+	ap.channelsMu.Unlock()
+
+	return chans, nil
+}
+
+func (ap *ApiProvider) GetChannels(ctx context.Context, channelTypes []string) []Channel {
+	if len(channelTypes) == 0 {
+		channelTypes = AllChanTypes
+	}
+
+	if _, err := ap.fetchAllChannels(ctx); err != nil {
+		return nil
+	}
+
+	snapshot := ap.ProvideChannelsMaps()
+	if snapshot == nil {
+		return nil
+	}
 
 	// Filter by requested channel types
 	var res []Channel
 	for _, t := range channelTypes {
-		for _, channel := range newSnapshot.Channels {
+		for _, channel := range snapshot.Channels {
 			if t == "public_channel" && !channel.IsPrivate && !channel.IsIM && !channel.IsMpIM {
 				res = append(res, channel)
 			}

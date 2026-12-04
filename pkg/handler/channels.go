@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -161,7 +162,23 @@ func (ch *ChannelsHandler) ChannelsHandler(ctx context.Context, request mcp.Call
 		channelList []Channel
 	)
 
-	allChannels := ch.apiProvider.ProvideChannelsMaps().Channels
+	allChannelsMap := ch.apiProvider.ProvideChannelsMaps()
+	for _, t := range channelTypes {
+		if t == "im" && !hasIMChannels(allChannelsMap) {
+			refreshCtx, cancel := context.WithTimeout(ctx, imRefreshTimeout)
+			if refreshErr := ch.apiProvider.RefreshIMChannels(refreshCtx); refreshErr != nil && !errors.Is(refreshErr, provider.ErrRefreshRateLimited) {
+				ch.logger.Warn("Failed to refresh IM channels for channels_list", zap.Error(refreshErr))
+			}
+			cancel()
+			allChannelsMap = ch.apiProvider.ProvideChannelsMaps()
+			break
+		}
+	}
+
+	var allChannels map[string]provider.Channel
+	if allChannelsMap != nil {
+		allChannels = allChannelsMap.Channels
+	}
 	ch.logger.Debug("Total channels available", zap.Int("count", len(allChannels)))
 
 	channels := filterChannelsByTypes(allChannels, channelTypes)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"regexp"
@@ -31,6 +32,56 @@ const (
 	defaultConversationsExpressionLimit = "1d"
 	maxFileSizeBytes                    = 5 * 1024 * 1024 // 5MB limit
 )
+
+var (
+	imRefreshTimeout      = 15 * time.Second
+	channelRefreshTimeout = 20 * time.Second
+	errFileTooLarge       = errors.New("file exceeds maximum allowed size")
+)
+
+type limitedWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > l.remaining {
+		return 0, errFileTooLarge
+	}
+	n, err := l.w.Write(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+func hasIMChannels(cache *provider.ChannelsCache) bool {
+	if cache == nil {
+		return false
+	}
+	for _, ch := range cache.Channels {
+		if ch.IsIM {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTMLMimetype(mimetype string) bool {
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(mimetype, ";")[0]))
+	return mime == "text/html" || mime == "application/xhtml+xml" || mime == "application/xhtml"
+}
+
+func looksLikeHTML(data []byte) bool {
+	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) > 512 {
+		trimmed = trimmed[:512]
+	}
+	lower := strings.ToLower(string(trimmed))
+	return strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html")
+}
 
 var validFilterKeys = map[string]struct{}{
 	"is":     {},
@@ -250,6 +301,10 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		zap.String("thread_ts", params.threadTs),
 		zap.String("content_type", params.contentType),
 	)
+	if err := ctx.Err(); err != nil {
+		ch.logger.Warn("Request context cancelled before posting Slack message", zap.Error(err))
+		return nil, err
+	}
 	respChannel, respTimestamp, err := ch.apiProvider.Slack().PostMessageContext(ctx, params.channel, options...)
 	if err != nil {
 		ch.logger.Error("Slack PostMessageContext failed", zap.Error(err))
@@ -296,6 +351,10 @@ func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Co
 		zap.String("ts", params.ts),
 		zap.String("content_type", params.contentType),
 	)
+	if err := ctx.Err(); err != nil {
+		ch.logger.Warn("Request context cancelled before updating Slack message", zap.Error(err))
+		return nil, err
+	}
 	respChannel, respTimestamp, _, err := ch.apiProvider.Slack().UpdateMessageContext(ctx, params.channel, params.ts, options...)
 	if err != nil {
 		ch.logger.Error("Slack UpdateMessageContext failed", zap.Error(err))
@@ -403,6 +462,14 @@ func (ch *ConversationsHandler) UsersSearchHandler(ctx context.Context, request 
 	}
 
 	channelsMap := ch.apiProvider.ProvideChannelsMaps()
+	if !hasIMChannels(channelsMap) {
+		refreshCtx, cancel := context.WithTimeout(ctx, imRefreshTimeout)
+		if refreshErr := ch.apiProvider.RefreshIMChannels(refreshCtx); refreshErr != nil && !errors.Is(refreshErr, provider.ErrRefreshRateLimited) {
+			ch.logger.Warn("Failed to refresh IM channels for users_search", zap.Error(refreshErr))
+		}
+		cancel()
+		channelsMap = ch.apiProvider.ProvideChannelsMaps()
+	}
 
 	results := make([]UserSearchResult, 0, len(users))
 	for _, user := range users {
@@ -411,10 +478,12 @@ func (ch *ConversationsHandler) UsersSearchHandler(ctx context.Context, request 
 		}
 
 		dmChannelID := ""
-		for _, ch := range channelsMap.Channels {
-			if ch.IsIM && ch.User == user.ID {
-				dmChannelID = ch.ID
-				break
+		if channelsMap != nil {
+			for _, ch := range channelsMap.Channels {
+				if ch.IsIM && ch.User == user.ID {
+					dmChannelID = ch.ID
+					break
+				}
 			}
 		}
 
@@ -475,13 +544,23 @@ func (ch *ConversationsHandler) FilesGetHandler(ctx context.Context, request mcp
 		return nil, errors.New("file has no downloadable URL")
 	}
 
-	err = ch.apiProvider.Slack().GetFileContext(ctx, downloadURL, &buf)
+	lw := &limitedWriter{w: &buf, remaining: maxFileSizeBytes}
+	err = ch.apiProvider.Slack().GetFileContext(ctx, downloadURL, lw)
 	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return nil, fmt.Errorf("file size exceeds maximum allowed size of %d bytes", maxFileSizeBytes)
+		}
 		ch.logger.Error("Slack GetFileContext failed", zap.Error(err))
 		return nil, err
 	}
 
 	content := buf.Bytes()
+	if !isHTMLMimetype(fileInfo.Mimetype) && looksLikeHTML(content) {
+		ch.logger.Error("Slack GetFileContext returned HTML instead of file bytes",
+			zap.String("file_id", fileInfo.ID),
+			zap.String("mimetype", fileInfo.Mimetype))
+		return nil, fmt.Errorf("failed to download file %s (%s): Slack returned an HTML page instead of file bytes (authentication or permission issue)", fileInfo.ID, fileInfo.Mimetype)
+	}
 
 	// For image files, return as native MCP image content so the client
 	// can render them directly without base64-in-JSON overflow.
@@ -1512,6 +1591,10 @@ func (ch *ConversationsHandler) resolveChannelID(ctx context.Context, channel st
 		return channel, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	// First attempt: try to resolve from current cache
 	channelsMaps := ch.apiProvider.ProvideChannelsMaps()
 	chn, ok := channelsMaps.ChannelsInv[channel]
@@ -1519,11 +1602,44 @@ func (ch *ConversationsHandler) resolveChannelID(ctx context.Context, channel st
 		return channelsMaps.Channels[chn].ID, nil
 	}
 
-	// Channel not found - try refreshing cache and retry once
-	ch.logger.Debug("Channel not found in cache, attempting refresh",
-		zap.String("channel", channel))
+	// Channel not found - try refreshing cache and retry once.
+	// Direct user DMs (@username) only need the lightweight IM list rather than
+	// scanning every channel in the workspace; group DMs (@mpdm-*) and named
+	// channels (#channel) require a full refresh, bounded by a short timeout so
+	// slow workspaces do not trigger blind MCP client timeouts.
+	isIMLookup := strings.HasPrefix(channel, "@") && !strings.HasPrefix(channel, "@mpdm-")
+	var (
+		refreshTimeout time.Duration
+		refreshErr     error
+	)
+	if isIMLookup {
+		refreshTimeout = imRefreshTimeout
+		ch.logger.Debug("DM channel not found in cache, refreshing IM channels",
+			zap.String("channel", channel))
+		refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		refreshErr = ch.apiProvider.RefreshIMChannels(refreshCtx)
+		cancel()
+	} else {
+		refreshTimeout = channelRefreshTimeout
+		ch.logger.Debug("Channel not found in cache, attempting refresh",
+			zap.String("channel", channel))
+		refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		refreshErr = ch.apiProvider.ForceRefreshChannels(refreshCtx)
+		cancel()
+	}
 
-	refreshErr := ch.apiProvider.ForceRefreshChannels(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	if errors.Is(refreshErr, context.DeadlineExceeded) {
+		if !isIMLookup {
+			ch.apiProvider.TriggerBackgroundChannelsRefresh()
+			return "", fmt.Errorf("channel %q not found in cache and refresh timed out after %s; pass the channel ID directly (e.g. C…/D…) or wait for background cache sync", channel, refreshTimeout)
+		}
+		return "", fmt.Errorf("channel %q not found in cache and IM refresh timed out after %s; pass the DM channel ID directly (e.g. D… from users_search)", channel, refreshTimeout)
+	}
+
 	wasRateLimited := errors.Is(refreshErr, provider.ErrRefreshRateLimited)
 
 	if refreshErr != nil && !wasRateLimited {
@@ -1547,6 +1663,10 @@ func (ch *ConversationsHandler) resolveChannelID(ctx context.Context, channel st
 		ch.logger.Error("Channel not found even after cache refresh",
 			zap.String("channel", channel))
 		return "", fmt.Errorf("channel %q not found", channel)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	ch.logger.Debug("Channel found after cache refresh",

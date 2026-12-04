@@ -1,17 +1,23 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/test/util"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/openai/openai-go"
@@ -818,5 +824,304 @@ func TestUnitParseParamsToolUpdateMessage(t *testing.T) {
 		}))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "content_type")
+	})
+}
+
+type unitMockSlackClient struct {
+	provider.SlackAPI
+	mu            sync.Mutex
+	convCalls     [][]string
+	getConvs      func(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error)
+	postMessage   func(ctx context.Context, channel string, options ...slack.MsgOption) (string, string, error)
+	updateMessage func(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error)
+	usersSearch   func(ctx context.Context, query string, count int) ([]slack.User, error)
+	getFileInfo   func(ctx context.Context, fileID string, count, page int) (*slack.File, []slack.Comment, *slack.Paging, error)
+	getFile       func(ctx context.Context, downloadURL string, writer io.Writer) error
+}
+
+func (m *unitMockSlackClient) GetConversationsContext(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
+	m.mu.Lock()
+	var typesCopy []string
+	if params != nil {
+		typesCopy = append([]string(nil), params.Types...)
+	}
+	m.convCalls = append(m.convCalls, typesCopy)
+	fn := m.getConvs
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, params)
+	}
+	return nil, "", nil
+}
+
+func (m *unitMockSlackClient) PostMessageContext(ctx context.Context, channel string, options ...slack.MsgOption) (string, string, error) {
+	if m.postMessage != nil {
+		return m.postMessage(ctx, channel, options...)
+	}
+	return channel, "1796383324.661939", nil
+}
+
+func (m *unitMockSlackClient) UpdateMessageContext(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error) {
+	if m.updateMessage != nil {
+		return m.updateMessage(ctx, channelID, timestamp, options...)
+	}
+	return channelID, timestamp, "", nil
+}
+
+func (m *unitMockSlackClient) UsersSearch(ctx context.Context, query string, count int) ([]slack.User, error) {
+	if m.usersSearch != nil {
+		return m.usersSearch(ctx, query, count)
+	}
+	return nil, nil
+}
+
+func (m *unitMockSlackClient) GetFileInfoContext(ctx context.Context, fileID string, count, page int) (*slack.File, []slack.Comment, *slack.Paging, error) {
+	if m.getFileInfo != nil {
+		return m.getFileInfo(ctx, fileID, count, page)
+	}
+	return nil, nil, nil, errors.New("not implemented")
+}
+
+func (m *unitMockSlackClient) GetFileContext(ctx context.Context, downloadURL string, writer io.Writer) error {
+	if m.getFile != nil {
+		return m.getFile(ctx, downloadURL, writer)
+	}
+	return errors.New("not implemented")
+}
+
+func TestUnitResolveChannelID_IMUsesRefreshIMChannels(t *testing.T) {
+	users := &provider.UsersCache{
+		Users:    map[string]slack.User{"U04A6": {ID: "U04A6", Name: "a.cherenkov", RealName: "Artyom"}},
+		UsersInv: map[string]string{"a.cherenkov": "U04A6"},
+	}
+	channels := &provider.ChannelsCache{
+		Channels:    map[string]provider.Channel{"C123": {ID: "C123", Name: "#general"}},
+		ChannelsInv: map[string]string{"#general": "C123"},
+	}
+	client := &unitMockSlackClient{
+		getConvs: func(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
+			return []slack.Channel{
+				{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "D04A6", IsIM: true, User: "U04A6"}}},
+			}, "", nil
+		},
+	}
+
+	ap := provider.NewTestProvider(client, zap.NewNop(), users, channels, "", 0)
+	ch := NewConversationsHandler(ap, zap.NewNop())
+
+	got, err := ch.resolveChannelID(context.Background(), "@a.cherenkov")
+	require.NoError(t, err)
+	assert.Equal(t, "D04A6", got)
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	require.Len(t, client.convCalls, 1)
+	assert.Equal(t, []string{"im"}, client.convCalls[0])
+}
+
+func TestUnitResolveChannelID_NamedChannelTimeoutTriggersErrorAndHint(t *testing.T) {
+	origTimeout := channelRefreshTimeout
+	channelRefreshTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { channelRefreshTimeout = origTimeout })
+
+	var calls atomic.Int32
+	bgTriggered := make(chan struct{})
+	client := &unitMockSlackClient{
+		getConvs: func(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, "", ctx.Err()
+			}
+			close(bgTriggered)
+			return nil, "", errors.New("stop background refresh")
+		},
+	}
+
+	ap := provider.NewTestProvider(client, zap.NewNop(), nil, nil, "", 0)
+	ch := NewConversationsHandler(ap, zap.NewNop())
+
+	_, err := ch.resolveChannelID(context.Background(), "#missing")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out")
+	assert.Contains(t, err.Error(), "channel ID")
+
+	select {
+	case <-bgTriggered:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected background full refresh to be triggered after timeout")
+	}
+}
+
+func TestUnitMessageHandlers_CanceledContextSkipsSlackWrite(t *testing.T) {
+	t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "true")
+
+	var postCalled, updateCalled atomic.Bool
+	client := &unitMockSlackClient{
+		postMessage: func(ctx context.Context, channel string, options ...slack.MsgOption) (string, string, error) {
+			postCalled.Store(true)
+			return channel, "1.2", nil
+		},
+		updateMessage: func(ctx context.Context, channelID, timestamp string, options ...slack.MsgOption) (string, string, string, error) {
+			updateCalled.Store(true)
+			return channelID, timestamp, "", nil
+		},
+	}
+
+	ap := provider.NewTestProvider(client, zap.NewNop(), nil, nil, "", 0)
+	ch := NewConversationsHandler(ap, zap.NewNop())
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var addReq mcp.CallToolRequest
+	addReq.Params.Arguments = map[string]any{
+		"channel_id": "C123",
+		"text":       "hello",
+	}
+	_, err := ch.ConversationsAddMessageHandler(canceledCtx, addReq)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, postCalled.Load(), "PostMessageContext must not run when ctx is already canceled")
+
+	var updReq mcp.CallToolRequest
+	updReq.Params.Arguments = map[string]any{
+		"channel_id": "C123",
+		"ts":         "1796215118.915379",
+		"text":       "updated",
+	}
+	_, err = ch.ConversationsUpdateMessageHandler(canceledCtx, updReq)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, updateCalled.Load(), "UpdateMessageContext must not run when ctx is already canceled")
+}
+
+func TestUnitUsersSearchHandler_PopulatesDMChannelIDFromIMRefresh(t *testing.T) {
+	users := &provider.UsersCache{
+		Users:    map[string]slack.User{"U1": {ID: "U1", Name: "alice", RealName: "Alice"}},
+		UsersInv: map[string]string{"alice": "U1"},
+	}
+	channels := &provider.ChannelsCache{
+		Channels:    map[string]provider.Channel{"C1": {ID: "C1", Name: "#general"}},
+		ChannelsInv: map[string]string{"#general": "C1"},
+	}
+	client := &unitMockSlackClient{
+		usersSearch: func(ctx context.Context, query string, count int) ([]slack.User, error) {
+			return []slack.User{{ID: "U1", Name: "alice", RealName: "Alice"}}, nil
+		},
+		getConvs: func(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
+			return []slack.Channel{
+				{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "D1", IsIM: true, User: "U1"}}},
+			}, "", nil
+		},
+	}
+
+	ap := provider.NewTestProvider(client, zap.NewNop(), users, channels, "", 0)
+	ch := NewConversationsHandler(ap, zap.NewNop())
+
+	var req mcp.CallToolRequest
+	req.Params.Arguments = map[string]any{"query": "alice"}
+
+	res, err := ch.UsersSearchHandler(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, res.Content, 1)
+	txt, ok := res.Content[0].(mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, txt.Text, "D1")
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	require.Len(t, client.convCalls, 1)
+	assert.Equal(t, []string{"im"}, client.convCalls[0])
+}
+
+func TestUnitFilesGetHandler_ImageHTMLAndSizeGuard(t *testing.T) {
+	t.Setenv("SLACK_MCP_ATTACHMENT_TOOL", "true")
+
+	newReq := func(fileID string) mcp.CallToolRequest {
+		var req mcp.CallToolRequest
+		req.Params.Arguments = map[string]any{"file_id": fileID}
+		return req
+	}
+
+	t.Run("valid image returns MCP ImageContent", func(t *testing.T) {
+		pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-payload")
+		client := &unitMockSlackClient{
+			getFileInfo: func(ctx context.Context, fileID string, count, page int) (*slack.File, []slack.Comment, *slack.Paging, error) {
+				return &slack.File{
+					ID:                 fileID,
+					Name:               "shot.png",
+					Mimetype:           "image/png",
+					Size:               len(pngBytes),
+					URLPrivateDownload: "https://files.slack.com/shot.png",
+				}, nil, nil, nil
+			},
+			getFile: func(ctx context.Context, downloadURL string, writer io.Writer) error {
+				_, err := writer.Write(pngBytes)
+				return err
+			},
+		}
+
+		ap := provider.NewTestProvider(client, zap.NewNop(), nil, nil, "", 0)
+		ch := NewConversationsHandler(ap, zap.NewNop())
+
+		res, err := ch.FilesGetHandler(context.Background(), newReq("F1"))
+		require.NoError(t, err)
+		require.Len(t, res.Content, 2)
+		txt, ok := res.Content[0].(mcp.TextContent)
+		require.True(t, ok, "expected TextContent metadata as first item")
+		assert.Contains(t, txt.Text, `"file_id":"F1"`)
+		img, ok := res.Content[1].(mcp.ImageContent)
+		require.True(t, ok, "expected ImageContent as second item")
+		assert.Equal(t, "image/png", img.MIMEType)
+		assert.NotEmpty(t, img.Data)
+	})
+
+	t.Run("HTML login page returned for image mimetype fails", func(t *testing.T) {
+		client := &unitMockSlackClient{
+			getFileInfo: func(ctx context.Context, fileID string, count, page int) (*slack.File, []slack.Comment, *slack.Paging, error) {
+				return &slack.File{
+					ID:                 fileID,
+					Name:               "shot.png",
+					Mimetype:           "image/png",
+					Size:               40,
+					URLPrivateDownload: "https://files.slack.com/shot.png",
+				}, nil, nil, nil
+			},
+			getFile: func(ctx context.Context, downloadURL string, writer io.Writer) error {
+				_, err := writer.Write([]byte("  \n<!DOCTYPE html><html><body>Sign in</body></html>"))
+				return err
+			},
+		}
+
+		ap := provider.NewTestProvider(client, zap.NewNop(), nil, nil, "", 0)
+		ch := NewConversationsHandler(ap, zap.NewNop())
+
+		_, err := ch.FilesGetHandler(context.Background(), newReq("F2"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HTML page")
+	})
+
+	t.Run("stream exceeding maxFileSizeBytes fails even when metadata Size is 0", func(t *testing.T) {
+		client := &unitMockSlackClient{
+			getFileInfo: func(ctx context.Context, fileID string, count, page int) (*slack.File, []slack.Comment, *slack.Paging, error) {
+				return &slack.File{
+					ID:                 fileID,
+					Name:               "huge.txt",
+					Mimetype:           "text/plain",
+					Size:               0,
+					URLPrivateDownload: "https://files.slack.com/huge.txt",
+				}, nil, nil, nil
+			},
+			getFile: func(ctx context.Context, downloadURL string, writer io.Writer) error {
+				oversized := bytes.Repeat([]byte("a"), maxFileSizeBytes+1)
+				_, err := writer.Write(oversized)
+				return err
+			},
+		}
+
+		ap := provider.NewTestProvider(client, zap.NewNop(), nil, nil, "", 0)
+		ch := NewConversationsHandler(ap, zap.NewNop())
+
+		_, err := ch.FilesGetHandler(context.Background(), newReq("F3"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed size")
 	})
 }
